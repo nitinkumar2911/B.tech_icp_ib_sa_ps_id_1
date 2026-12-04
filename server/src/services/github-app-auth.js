@@ -1,8 +1,35 @@
-import { createSign } from 'node:crypto';
+import { createPrivateKey, createSign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const RETRY_DELAY_MS = 60 * 1000;
+
+function parsePrivateKey(value) {
+  let pem = String(value || '').trim();
+  if ((pem.startsWith('"') && pem.endsWith('"')) || (pem.startsWith("'") && pem.endsWith("'"))) pem = pem.slice(1, -1).trim();
+  pem = pem.replace(/\\r\\n|\\n|\\r/g, '\n');
+  if (!pem.includes('-----BEGIN')) {
+    const compact = pem.replace(/\s/g, '');
+    if (/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) pem = Buffer.from(compact, 'base64').toString('utf8');
+  }
+  const match = pem.match(/-----BEGIN (RSA PRIVATE KEY|PRIVATE KEY)-----([\s\S]*?)-----END \1-----/);
+  if (!match) throw new Error('Invalid PEM format');
+  const body = match[2].replace(/\s/g, '');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(body)) throw new Error('Invalid PEM body');
+  const normalized = '-----BEGIN ' + match[1] + '-----\n' + body.match(/.{1,64}/g).join('\n') + '\n-----END ' + match[1] + '-----\n';
+  const key = createPrivateKey(normalized);
+  if (key.asymmetricKeyType !== 'rsa') throw new Error('Expected RSA key');
+  return key;
+}
+
+function loadPrivateKey(env) {
+  if (env.GITHUB_PRIVATE_KEY) {
+    try { return parsePrivateKey(env.GITHUB_PRIVATE_KEY); } catch {
+      if (!env.GITHUB_PRIVATE_KEY_PATH) throw new Error('Invalid environment PEM');
+    }
+  }
+  return parsePrivateKey(readFileSync(env.GITHUB_PRIVATE_KEY_PATH, 'utf8'));
+}
 
 export function appAuthConfigured(env = process.env) {
   return Boolean(env.GITHUB_APP_ID && env.GITHUB_INSTALLATION_ID &&
@@ -31,10 +58,8 @@ export function createTokenProvider({ env = process.env, fetchImpl = fetch, now 
       const appId = env.GITHUB_APP_ID;
       const installationId = env.GITHUB_INSTALLATION_ID;
       if (!/^\d+$/.test(appId || '') || !/^\d+$/.test(installationId || '')) throw new Error();
-      stage = 'read private key';
-      const key = env.GITHUB_PRIVATE_KEY
-        ? env.GITHUB_PRIVATE_KEY.replace(/\\n/g, '\n')
-        : readFileSync(env.GITHUB_PRIVATE_KEY_PATH, 'utf8');
+      stage = 'load or parse RSA private key';
+      const key = loadPrivateKey(env);
       stage = 'sign app JWT';
       const seconds = Math.floor(now() / 1000);
       const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
