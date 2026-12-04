@@ -1,0 +1,18 @@
+{
+  "name": "github-app-token",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "generate-token": "node generate-token.mjs",
+    "test-token": "node test-token.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "octokit": "^5.0.7"
+  }
+}
