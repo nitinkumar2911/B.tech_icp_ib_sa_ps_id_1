@@ -23,17 +23,31 @@ function getOctokit() {
       const provider = createTokenProvider();
       appOctokit = new Octokit();
       appOctokit.hook.wrap('request', async (request, options) => {
-        const token = await provider.getToken();
         const send = value => request({
           ...options,
           headers: { ...options.headers, authorization: 'token ' + value },
         });
+        let token;
+        try {
+          token = await provider.getToken();
+        } catch (error) {
+          // All service requests fetch public GitHub information. Allow public
+          // reads while App credentials are unavailable, subject to public quota.
+          if (error?.code !== 'GITHUB_APP_AUTH_FAILED' || options.method !== 'GET') throw error;
+          return request(options);
+        }
         try {
           return await send(token);
         } catch (error) {
           if (error?.status !== 401) throw error;
           provider.invalidate(token);
-          return send(await provider.getToken());
+          try {
+            token = await provider.getToken();
+          } catch (refreshError) {
+            if (refreshError?.code !== 'GITHUB_APP_AUTH_FAILED' || options.method !== 'GET') throw refreshError;
+            return request(options);
+          }
+          return send(token);
         }
       });
     }
@@ -66,9 +80,11 @@ async function recordRateLimit(headers = {}) {
     return;
   }
 
-  const tokenType = (appAuthConfigured() || process.env.GITHUB_APP_TOKEN)
-    ? 'GITHUB_APP_TOKEN'
-    : 'UNAUTHENTICATED';
+  const tokenType = Number(headers['x-ratelimit-limit']) === 60
+    ? 'UNAUTHENTICATED'
+    : (appAuthConfigured() || process.env.GITHUB_APP_TOKEN)
+      ? 'GITHUB_APP_TOKEN'
+      : 'UNAUTHENTICATED';
 
   try {
     await ApiQuota.create({
