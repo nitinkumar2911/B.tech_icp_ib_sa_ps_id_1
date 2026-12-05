@@ -1,4 +1,5 @@
 import { Octokit } from '@octokit/rest';
+import { appAuthConfigured, createTokenProvider } from './github-app-auth.js';
 import Snapshot from '../models/Snapshot.js';
 import ApiQuota from '../models/ApiQuota.js';
 import { AppError } from '../middlewares/error.middleware.js';
@@ -10,12 +11,49 @@ const MAX_README_LENGTH = 6000;
 
 let cachedOctokit = null;
 let cachedToken = null;
+let appOctokit = null;
 
 /**
- * Lazily initialize Octokit with GITHUB_APP_TOKEN so env changes are respected.
- * @returns {Octokit}
+ * Prefer renewable GitHub App authentication when configured.
+ * The request hook checks token expiry even after a sleeping Render instance wakes.
  */
 function getOctokit() {
+  if (appAuthConfigured()) {
+    if (!appOctokit) {
+      const provider = createTokenProvider();
+      appOctokit = new Octokit();
+      appOctokit.hook.wrap('request', async (request, options) => {
+        const send = value => request({
+          ...options,
+          headers: { ...options.headers, authorization: 'token ' + value },
+        });
+        let token;
+        try {
+          token = await provider.getToken();
+        } catch (error) {
+          // All service requests fetch public GitHub information. Allow public
+          // reads while App credentials are unavailable, subject to public quota.
+          if (error?.code !== 'GITHUB_APP_AUTH_FAILED' || options.method !== 'GET') throw error;
+          return request(options);
+        }
+        try {
+          return await send(token);
+        } catch (error) {
+          if (error?.status !== 401) throw error;
+          provider.invalidate(token);
+          try {
+            token = await provider.getToken();
+          } catch (refreshError) {
+            if (refreshError?.code !== 'GITHUB_APP_AUTH_FAILED' || options.method !== 'GET') throw refreshError;
+            return request(options);
+          }
+          return send(token);
+        }
+      });
+    }
+    return appOctokit;
+  }
+
   const token = process.env.GITHUB_APP_TOKEN || '';
   if (!cachedOctokit || cachedToken !== token) {
     cachedToken = token;
@@ -42,9 +80,11 @@ async function recordRateLimit(headers = {}) {
     return;
   }
 
-  const tokenType = process.env.GITHUB_APP_TOKEN
-    ? 'GITHUB_APP_TOKEN'
-    : 'UNAUTHENTICATED';
+  const tokenType = Number(headers['x-ratelimit-limit']) === 60
+    ? 'UNAUTHENTICATED'
+    : (appAuthConfigured() || process.env.GITHUB_APP_TOKEN)
+      ? 'GITHUB_APP_TOKEN'
+      : 'UNAUTHENTICATED';
 
   try {
     await ApiQuota.create({
@@ -86,7 +126,7 @@ async function handleGitHubError(err) {
     const resetAt = headers['x-ratelimit-reset']
       ? new Date(Number(headers['x-ratelimit-reset']) * 1000).toISOString()
       : null;
-    const tokenConfigured = Boolean(process.env.GITHUB_APP_TOKEN);
+    const tokenConfigured = appAuthConfigured() || Boolean(process.env.GITHUB_APP_TOKEN);
 
     throw new AppError(
       tokenConfigured
