@@ -5,6 +5,7 @@ import ApiQuota from '../models/ApiQuota.js';
 import { AppError } from '../middlewares/error.middleware.js';
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+const SNAPSHOT_RETENTION_MS = 30 * TWENTY_FOUR_HOURS_MS;
 const REPOS_PER_PAGE = 100;
 const MAX_REPO_PAGES = 3; // 300 repos max
 const MAX_README_LENGTH = 6000;
@@ -27,6 +28,14 @@ function getOctokit() {
           ...options,
           headers: { ...options.headers, authorization: 'token ' + value },
         });
+        const fallback = async () => {
+          const backup = process.env.GITHUB_APP_TOKEN?.trim();
+          if (backup) {
+            try { return await send(backup); }
+            catch (error) { if (error?.status !== 401) throw error; }
+          }
+          return request(options);
+        };
         let token;
         try {
           token = await provider.getToken();
@@ -34,7 +43,7 @@ function getOctokit() {
           // All service requests fetch public GitHub information. Allow public
           // reads while App credentials are unavailable, subject to public quota.
           if (error?.code !== 'GITHUB_APP_AUTH_FAILED' || options.method !== 'GET') throw error;
-          return request(options);
+          return fallback();
         }
         try {
           return await send(token);
@@ -45,9 +54,10 @@ function getOctokit() {
             token = await provider.getToken();
           } catch (refreshError) {
             if (refreshError?.code !== 'GITHUB_APP_AUTH_FAILED' || options.method !== 'GET') throw refreshError;
-            return request(options);
+            return fallback();
           }
-          return send(token);
+          try { return await send(token); }
+          catch (retryError) { if (retryError?.status !== 401) throw retryError; return fallback(); }
         }
       });
     }
@@ -117,21 +127,23 @@ async function handleGitHubError(err) {
 
   const remaining = headers['x-ratelimit-remaining'];
   const isRateLimit =
-    err?.status === 403 &&
-    (remaining === '0' ||
-      remaining === 0 ||
-      /rate limit/i.test(err?.message || ''));
+    err?.status === 429 || (err?.status === 403 &&
+    (remaining === '0' || remaining === 0 || headers['retry-after'] !== undefined ||
+      /rate limit/i.test(err?.message || '')));
 
   if (isRateLimit) {
-    const resetAt = headers['x-ratelimit-reset']
-      ? new Date(Number(headers['x-ratelimit-reset']) * 1000).toISOString()
-      : null;
-    const tokenConfigured = appAuthConfigured() || Boolean(process.env.GITHUB_APP_TOKEN);
+    const retryAfter = Number(headers['retry-after']);
+    const resetSeconds = Number(headers['x-ratelimit-reset']);
+    const resetMs = Number.isFinite(retryAfter) && retryAfter > 0
+      ? Date.now() + retryAfter * 1000
+      : (Number.isFinite(resetSeconds) && resetSeconds > 0 ? resetSeconds * 1000 : NaN);
+    const resetAt = Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : null;
+    const tokenConfigured = Number(headers['x-ratelimit-limit']) !== 60 &&
+      (appAuthConfigured() || Boolean(process.env.GITHUB_APP_TOKEN));
+    const retryMessage = resetAt && resetMs > Date.now() ? ' Retry after ' + resetAt + ' (UTC).' : ' Please retry later.';
 
     throw new AppError(
-      tokenConfigured
-        ? 'GitHub API rate limit exceeded for the configured token. Retry after the reset time.'
-        : 'GitHub API rate limit exceeded. Set GITHUB_APP_TOKEN in server/.env and restart the backend, or retry after the quota resets.',
+      'GitHub API rate limit exceeded.' + (tokenConfigured ? '' : ' Public API quota is in use; check server GitHub authentication.') + retryMessage,
       403,
       'RATE_LIMIT_EXCEEDED',
       {
@@ -158,6 +170,8 @@ export async function findSnapshotCache(username, { onlyValid = true } = {}) {
   const query = { githubUsername: normalized };
   if (onlyValid) {
     query.expiresAt = { $gt: new Date() };
+    query.fetchedAt = { $gt: new Date(Date.now() - TWENTY_FOUR_HOURS_MS) };
+    query.rateLimitFallback = { $ne: true };
   }
   return Snapshot.findOne(query).sort({ fetchedAt: -1 });
 }
@@ -363,7 +377,7 @@ export async function fetchGitHubSnapshot(
     languages: reposResult.languages,
     etags,
     fetchedAt: now,
-    expiresAt: new Date(now.getTime() + TWENTY_FOUR_HOURS_MS),
+    expiresAt: new Date(now.getTime() + SNAPSHOT_RETENTION_MS),
   };
 
   const snapshot = persist

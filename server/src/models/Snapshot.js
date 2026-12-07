@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 
-const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+const SNAPSHOT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 const snapshotRepoSchema = new mongoose.Schema(
   {
@@ -63,7 +63,7 @@ const snapshotSchema = new mongoose.Schema({
   },
   expiresAt: {
     type: Date,
-    default: () => new Date(Date.now() + TWENTY_FOUR_HOURS_MS),
+    default: () => new Date(Date.now() + SNAPSHOT_RETENTION_MS),
   },
 });
 

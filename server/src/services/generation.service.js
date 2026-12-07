@@ -14,6 +14,7 @@ import { generatePortfolioCopy } from './ai.service.js';
 import { AppError } from '../middlewares/error.middleware.js';
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+const SNAPSHOT_RETENTION_MS = 30 * TWENTY_FOUR_HOURS_MS;
 const TOP_README_COUNT = 12;
 const JOB_RETENTION_MS = 15 * 60 * 1000;
 
@@ -295,14 +296,21 @@ async function executePipeline({
   const reposWithReadmes = await runStep(
     'FETCH_READMES',
     async () => {
-      const enriched = await Promise.all(
-        topRepos.map(async (repo) => {
+      // Do not launch a burst of README requests or continue after quota exhaustion.
+      const enriched = [];
+      for (const repo of topRepos) {
+        const enrich = async () => {
           const repoObj =
             typeof repo.toObject === 'function' ? repo.toObject() : { ...repo };
 
-          if (repoObj.readmeExcerpt) {
-            return repoObj;
+          const cachedRepo = previousSnapshot?.repos?.find(r => Number(r.id) === Number(repoObj.id));
+          if (repoObj.readmeExcerpt) return repoObj;
+          if (cachedRepo?.readmeExcerpt && (usedStaleSnapshot ||
+            (cachedRepo.pushedAt && repoObj.pushedAt &&
+             new Date(cachedRepo.pushedAt).getTime() === new Date(repoObj.pushedAt).getTime()))) {
+            return { ...repoObj, readmeExcerpt: cachedRepo.readmeExcerpt };
           }
+          if (usedStaleSnapshot || readmeRateLimited) return repoObj;
 
           try {
             const readmeExcerpt = await getCleanReadme(
@@ -325,8 +333,9 @@ async function executePipeline({
               readmeExcerpt: repoObj.readmeExcerpt || '',
             };
           }
-        })
-      );
+        };
+        enriched.push(await enrich());
+      }
       return enriched;
     },
     { jobEntry, generationDoc }
@@ -362,13 +371,7 @@ async function executePipeline({
         snapshot.fetchedAt = now;
       }
       if (!validCache) {
-        const resetTime = rateLimitResetAt
-          ? new Date(rateLimitResetAt).getTime()
-          : NaN;
-        snapshot.expiresAt =
-          usedStaleSnapshot && Number.isFinite(resetTime) && resetTime > now.getTime()
-            ? new Date(resetTime + 60_000)
-            : new Date(now.getTime() + TWENTY_FOUR_HOURS_MS);
+        snapshot.expiresAt = new Date(now.getTime() + SNAPSHOT_RETENTION_MS);
       }
       await snapshot.save();
     } else {
@@ -379,7 +382,7 @@ async function executePipeline({
         languages: reposResult.languages,
         etags,
         fetchedAt: now,
-        expiresAt: new Date(now.getTime() + TWENTY_FOUR_HOURS_MS),
+        expiresAt: new Date(now.getTime() + SNAPSHOT_RETENTION_MS),
       });
     }
   }
@@ -497,8 +500,9 @@ async function executePipeline({
           repos: snapshotRepos,
           languages: reposResult.languages,
           etags,
-          fetchedAt: now,
-          expiresAt: new Date(now.getTime() + TWENTY_FOUR_HOURS_MS),
+          rateLimitFallback: usedStaleSnapshot,
+          fetchedAt: usedStaleSnapshot && previousSnapshot?.fetchedAt ? previousSnapshot.fetchedAt : now,
+          expiresAt: new Date(now.getTime() + SNAPSHOT_RETENTION_MS),
         });
       }
 
@@ -651,6 +655,7 @@ export async function startGenerationJob({
       const errorPayload = {
         code: err?.code || 'GENERATION_FAILED',
         message: err?.message || 'Portfolio generation failed',
+        ...(err?.details?.resetAt ? { resetAt: err.details.resetAt } : {}),
       };
 
       jobEntry.status = 'FAILED';
