@@ -5,6 +5,7 @@ import ApiQuota from '../models/ApiQuota.js';
 import { AppError } from '../middlewares/error.middleware.js';
 
 const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+const SNAPSHOT_RETENTION_MS = 30 * TWENTY_FOUR_HOURS_MS;
 const REPOS_PER_PAGE = 100;
 const MAX_REPO_PAGES = 3; // 300 repos max
 const MAX_README_LENGTH = 6000;
@@ -12,52 +13,130 @@ const MAX_README_LENGTH = 6000;
 let cachedOctokit = null;
 let cachedToken = null;
 let appOctokit = null;
+let blockedUntil = 0;
+let blockedError = null;
+
+function isQuotaError(error) {
+  const h = error?.response?.headers || {};
+  return error?.status === 429 || (error?.status === 403 &&
+    (String(h['x-ratelimit-remaining']) === '0' ||
+      h['retry-after'] !== undefined || /rate limit|abuse detection/i.test(error?.message || '')));
+}
+
+function isPermissionError(error) {
+  return error?.status === 403 && !isQuotaError(error) &&
+    /resource not accessible|permission|forbidden|not authorized/i.test(error?.message || '');
+}
+
+function reportFailure(error, mode) {
+  const h = error?.response?.headers || {};
+  console.warn('[github-api] request failed', JSON.stringify({
+    mode, status: error?.status, quota: h['x-ratelimit-limit'],
+    remaining: h['x-ratelimit-remaining'], reset: h['x-ratelimit-reset'],
+    retryAfter: h['retry-after'], rateLimited: isQuotaError(error),
+    permissionDenied: isPermissionError(error),
+    acceptedPermissions: h['x-accepted-github-permissions']
+  }));
+}
+
+function rememberQuota(error) {
+  if (!isQuotaError(error)) return;
+  const h = error?.response?.headers || {};
+  const retry = Number(h['retry-after']);
+  const reset = Number(h['x-ratelimit-reset']) * 1000;
+  const primary = String(h['x-ratelimit-remaining']) === '0';
+  blockedUntil = Math.max(Date.now() + 60000,
+    Number.isFinite(retry) && retry > 0 ? Date.now() + retry * 1000 : 0,
+    primary && Number.isFinite(reset) ? reset : 0);
+  blockedError = error;
+}
 
 /**
- * Prefer renewable GitHub App authentication when configured.
- * The request hook checks token expiry even after a sleeping Render instance wakes.
+ * Explicitly authenticate requests using the SDK's token auth strategy.
+ * Fall back only for authentication or permission errors, never for rate limits.
  */
 function getOctokit() {
   if (appAuthConfigured()) {
     if (!appOctokit) {
       const provider = createTokenProvider();
       appOctokit = new Octokit();
+      let authenticatedClient = null;
+      let authenticatedToken = null;
       appOctokit.hook.wrap('request', async (request, options) => {
-        const send = value => request({
-          ...options,
-          headers: { ...options.headers, authorization: 'token ' + value },
-        });
+        if (Date.now() < blockedUntil && blockedError) throw blockedError;
+        // Octokit endpoint options contain the outer client's request.hook.
+        // Never forward that hook to another Octokit client: it recursively
+        // re-enters this wrapper and exhausts the Node heap.
+        const { headers, request: outerRequest, ...rest } = options;
+        const { hook: ignoredHook, ...safeRequestOptions } = outerRequest || {};
+        const safeHeaders = { ...headers };
+        delete safeHeaders.authorization;
+        delete safeHeaders.Authorization;
+        const send = (value) => {
+          if (authenticatedToken !== value || !authenticatedClient) {
+            authenticatedToken = value;
+            authenticatedClient = new Octokit({ auth: value });
+          }
+          return authenticatedClient.request({ ...rest, headers: safeHeaders, request: safeRequestOptions });
+        };
+        const attempt = async (fn, mode) => {
+          try { return await fn(); }
+          catch (error) {
+            reportFailure(error, mode);
+            rememberQuota(error);
+            throw error;
+          }
+        };
+        const fallback = async () => {
+          const backup = process.env.GITHUB_APP_TOKEN?.trim();
+          if (backup) {
+            try { return await attempt(() => send(backup), 'backup-token'); }
+            catch (error) {
+              if (error?.status !== 401 && !isPermissionError(error)) throw error;
+            }
+          }
+          return attempt(() => request({ ...rest, headers: safeHeaders, request: safeRequestOptions }), 'public');
+        };
         let token;
-        try {
-          token = await provider.getToken();
-        } catch (error) {
-          // All service requests fetch public GitHub information. Allow public
-          // reads while App credentials are unavailable, subject to public quota.
+        try { token = await provider.getToken(); }
+        catch (error) {
           if (error?.code !== 'GITHUB_APP_AUTH_FAILED' || options.method !== 'GET') throw error;
-          return request(options);
+          return fallback();
         }
-        try {
-          return await send(token);
-        } catch (error) {
+        try { return await attempt(() => send(token), 'installation'); }
+        catch (error) {
+          if (isPermissionError(error) && options.method === 'GET') return fallback();
           if (error?.status !== 401) throw error;
           provider.invalidate(token);
-          try {
-            token = await provider.getToken();
-          } catch (refreshError) {
+          try { token = await provider.getToken(); }
+          catch (refreshError) {
             if (refreshError?.code !== 'GITHUB_APP_AUTH_FAILED' || options.method !== 'GET') throw refreshError;
-            return request(options);
+            return fallback();
           }
-          return send(token);
+          try { return await attempt(() => send(token), 'installation-renewed'); }
+          catch (retryError) {
+            if (options.method !== 'GET' || (retryError?.status !== 401 && !isPermissionError(retryError))) throw retryError;
+            return fallback();
+          }
         }
       });
     }
     return appOctokit;
   }
 
-  const token = process.env.GITHUB_APP_TOKEN || '';
+  const token = process.env.GITHUB_APP_TOKEN?.trim() || '';
   if (!cachedOctokit || cachedToken !== token) {
     cachedToken = token;
     cachedOctokit = new Octokit(token ? { auth: token } : {});
+    cachedOctokit.hook.wrap('request', async (request, options) => {
+      if (Date.now() < blockedUntil && blockedError) throw blockedError;
+      try { return await request(options); }
+      catch (error) {
+        reportFailure(error, token ? 'backup-token' : 'public');
+        rememberQuota(error);
+        throw error;
+      }
+    });
   }
   return cachedOctokit;
 }
@@ -115,23 +194,22 @@ async function handleGitHubError(err) {
     );
   }
 
-  const remaining = headers['x-ratelimit-remaining'];
-  const isRateLimit =
-    err?.status === 403 &&
-    (remaining === '0' ||
-      remaining === 0 ||
-      /rate limit/i.test(err?.message || ''));
+  const isRateLimit = isQuotaError(err);
 
   if (isRateLimit) {
-    const resetAt = headers['x-ratelimit-reset']
-      ? new Date(Number(headers['x-ratelimit-reset']) * 1000).toISOString()
-      : null;
-    const tokenConfigured = appAuthConfigured() || Boolean(process.env.GITHUB_APP_TOKEN);
+    const retryAfter = Number(headers['retry-after']);
+    const resetSeconds = Number(headers['x-ratelimit-reset']);
+    const resetMs = Number.isFinite(retryAfter) && retryAfter > 0
+      ? Date.now() + retryAfter * 1000
+      : (Number.isFinite(resetSeconds) && resetSeconds > 0 ? resetSeconds * 1000 : NaN);
+    const effectiveReset = Math.max(blockedUntil, Number.isFinite(resetMs) ? resetMs : 0);
+    const resetAt = effectiveReset > 0 ? new Date(effectiveReset).toISOString() : null;
+    const tokenConfigured = Number(headers['x-ratelimit-limit']) !== 60 &&
+      (appAuthConfigured() || Boolean(process.env.GITHUB_APP_TOKEN));
+    const retryMessage = resetAt && effectiveReset > Date.now() ? ' Retry after ' + resetAt + ' (UTC).' : ' Please retry later.';
 
     throw new AppError(
-      tokenConfigured
-        ? 'GitHub API rate limit exceeded for the configured token. Retry after the reset time.'
-        : 'GitHub API rate limit exceeded. Set GITHUB_APP_TOKEN in server/.env and restart the backend, or retry after the quota resets.',
+      'GitHub API rate limit exceeded.' + (tokenConfigured ? '' : ' Public API quota is in use; check server GitHub authentication.') + retryMessage,
       403,
       'RATE_LIMIT_EXCEEDED',
       {
@@ -139,6 +217,10 @@ async function handleGitHubError(err) {
         tokenConfigured,
       }
     );
+  }
+
+  if (isPermissionError(err)) {
+    throw new AppError('GitHub denied access to this resource. Check GitHub App read permissions or configure a valid public-read backup token.', 403, 'GITHUB_PERMISSION_DENIED');
   }
 
   throw new AppError(
@@ -158,6 +240,8 @@ export async function findSnapshotCache(username, { onlyValid = true } = {}) {
   const query = { githubUsername: normalized };
   if (onlyValid) {
     query.expiresAt = { $gt: new Date() };
+    query.fetchedAt = { $gt: new Date(Date.now() - TWENTY_FOUR_HOURS_MS) };
+    query.rateLimitFallback = { $ne: true };
   }
   return Snapshot.findOne(query).sort({ fetchedAt: -1 });
 }
@@ -363,7 +447,7 @@ export async function fetchGitHubSnapshot(
     languages: reposResult.languages,
     etags,
     fetchedAt: now,
-    expiresAt: new Date(now.getTime() + TWENTY_FOUR_HOURS_MS),
+    expiresAt: new Date(now.getTime() + SNAPSHOT_RETENTION_MS),
   };
 
   const snapshot = persist
@@ -416,7 +500,7 @@ export async function getCleanReadme(owner, repo) {
 
     return cleaned;
   } catch (err) {
-    if (err?.status === 404) {
+    if (err?.status === 404 || isPermissionError(err)) {
       return '';
     }
     await handleGitHubError(err);

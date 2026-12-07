@@ -4,22 +4,52 @@ import { readFileSync } from 'node:fs';
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const RETRY_DELAY_MS = 60 * 1000;
 
-function parsePrivateKey(value) {
-  let pem = String(value || '').trim();
-  if ((pem.startsWith('"') && pem.endsWith('"')) || (pem.startsWith("'") && pem.endsWith("'"))) pem = pem.slice(1, -1).trim();
-  pem = pem.replace(/\\r\\n|\\n|\\r/g, '\n');
-  if (!pem.includes('-----BEGIN')) {
-    const compact = pem.replace(/\s/g, '');
-    if (/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) pem = Buffer.from(compact, 'base64').toString('utf8');
+export function parsePrivateKey(value) {
+  // Accept full PEM, escaped PEM, bare DER base64, or base64-wrapped PEM.
+  // Bound decoding depth and never expose key data in errors or logs.
+  const candidates = [String(value || '')];
+  const seen = new Set();
+  for (let i = 0; i < candidates.length && i < 8; i++) {
+    let input = candidates[i].replace(/^\uFEFF/, '').trim();
+    if (!input || seen.has(input)) continue;
+    seen.add(input);
+    if (input.startsWith('"') && input.endsWith('"')) {
+      try {
+        const decoded = JSON.parse(input);
+        if (typeof decoded === 'string') candidates.push(decoded);
+      } catch {}
+    }
+    if ((input.startsWith('"') && input.endsWith('"')) ||
+        (input.startsWith("'") && input.endsWith("'"))) {
+      input = input.slice(1, -1).trim();
+    }
+    input = input.replace(/\\r\\n|\\n|\\r/g, '\n');
+    const match = input.match(/-----BEGIN (RSA PRIVATE KEY|PRIVATE KEY)-----([\s\S]*?)-----END \1-----/);
+    if (match) {
+      const body = match[2].replace(/\s/g, '');
+      const normalized = '-----BEGIN ' + match[1] + '-----\n' +
+        (body.match(/.{1,64}/g) || []).join('\n') +
+        '\n-----END ' + match[1] + '-----\n';
+      try {
+        const key = createPrivateKey(normalized);
+        if (key.asymmetricKeyType === 'rsa') return key;
+      } catch {}
+      candidates.push(body);
+    }
+    const compact = input.replace(/\s/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact) || compact.length % 4 === 1) continue;
+    const bytes = Buffer.from(compact, 'base64');
+    for (const type of ['pkcs1', 'pkcs8']) {
+      try {
+        const key = createPrivateKey({ key: bytes, format: 'der', type });
+        if (key.asymmetricKeyType === 'rsa') return key;
+      } catch {}
+    }
+    const decoded = bytes.toString('utf8').trim();
+    // A second encoding layer is occasionally introduced by clipboard tools.
+    if (/^[\x09\x0A\x0D\x20-\x7E\uFEFF]+$/.test(decoded)) candidates.push(decoded);
   }
-  const match = pem.match(/-----BEGIN (RSA PRIVATE KEY|PRIVATE KEY)-----([\s\S]*?)-----END \1-----/);
-  if (!match) throw new Error('Invalid PEM format');
-  const body = match[2].replace(/\s/g, '');
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(body)) throw new Error('Invalid PEM body');
-  const normalized = '-----BEGIN ' + match[1] + '-----\n' + body.match(/.{1,64}/g).join('\n') + '\n-----END ' + match[1] + '-----\n';
-  const key = createPrivateKey(normalized);
-  if (key.asymmetricKeyType !== 'rsa') throw new Error('Expected RSA key');
-  return key;
+  throw new Error('Invalid or incomplete RSA private key');
 }
 
 function loadPrivateKey(env) {
