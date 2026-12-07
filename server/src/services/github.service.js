@@ -64,7 +64,11 @@ function getOctokit() {
       let authenticatedToken = null;
       appOctokit.hook.wrap('request', async (request, options) => {
         if (Date.now() < blockedUntil && blockedError) throw blockedError;
-        const { headers, ...rest } = options;
+        // Octokit endpoint options contain the outer client's request.hook.
+        // Never forward that hook to another Octokit client: it recursively
+        // re-enters this wrapper and exhausts the Node heap.
+        const { headers, request: outerRequest, ...rest } = options;
+        const { hook: ignoredHook, ...safeRequestOptions } = outerRequest || {};
         const safeHeaders = { ...headers };
         delete safeHeaders.authorization;
         delete safeHeaders.Authorization;
@@ -73,7 +77,7 @@ function getOctokit() {
             authenticatedToken = value;
             authenticatedClient = new Octokit({ auth: value });
           }
-          return authenticatedClient.request({ ...rest, headers: safeHeaders });
+          return authenticatedClient.request({ ...rest, headers: safeHeaders, request: safeRequestOptions });
         };
         const attempt = async (fn, mode) => {
           try { return await fn(); }
@@ -91,7 +95,7 @@ function getOctokit() {
               if (error?.status !== 401 && !isPermissionError(error)) throw error;
             }
           }
-          return attempt(() => request({ ...rest, headers: safeHeaders }), 'public');
+          return attempt(() => request({ ...rest, headers: safeHeaders, request: safeRequestOptions }), 'public');
         };
         let token;
         try { token = await provider.getToken(); }
